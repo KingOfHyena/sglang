@@ -105,6 +105,15 @@ class TestDecodeHandsOutFinishedFrames(CustomTestCase):
             )
 
 
+class TestCudaVideoEncoderEligibility(CustomTestCase):
+    def test_cuda_mp4_can_open_without_memfd_create(self):
+        with mock.patch.dict(vars(os)):
+            vars(os).pop("memfd_create", None)
+            self.assertTrue(
+                CudaVideoEncoder.can_open("clip.mp4", device=torch.device("cuda"))
+            )
+
+
 @unittest.skipUnless(condition=torch.cuda.is_available(), reason="needs CUDA")
 class TestStreamedEncode(CustomTestCase):
     @staticmethod

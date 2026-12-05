@@ -5,7 +5,7 @@
 
 import atexit
 import json
-import mmap
+import math
 import os
 import queue
 import subprocess
@@ -48,119 +48,40 @@ _MAX_CACHED_CUDA_VIDEO_BUFFER_BYTES = 1024 * 1024 * 1024
 _MAX_CUDA_VIDEO_CONVERSION_CHUNK_BYTES = 128 * 1024 * 1024
 _MAX_PARALLEL_CUDA_VIDEO_SAVES = 2
 _cuda_video_buffer_cache_lock = threading.Lock()
-_cached_cuda_video_buffer: "_CudaMemfdVideoBuffer | None" = None
-
-
-class _CudaMemfdVideoBuffer:
-    """CUDA-registered memfd mapping that stages raw frames for ffmpeg."""
-
-    def __init__(self, shape: tuple[int, ...]):
-        self.shape = shape
-        self.nbytes = int(np.prod(shape, dtype=np.int64))
-        self.fd = -1
-        self.mapping: mmap.mmap | None = None
-        self.array: np.ndarray | None = None
-        self.tensor: torch.Tensor | None = None
-        self._registered = False
-
-        try:
-            self.fd = os.memfd_create(
-                "sglang-video-frames",
-                flags=getattr(os, "MFD_CLOEXEC", 0),
-            )
-            os.ftruncate(self.fd, self.nbytes)
-            self.mapping = mmap.mmap(
-                self.fd,
-                self.nbytes,
-                flags=mmap.MAP_SHARED,
-                prot=mmap.PROT_READ | mmap.PROT_WRITE,
-            )
-            self.array = np.ndarray(shape, dtype=np.uint8, buffer=self.mapping)
-            error = torch.cuda.cudart().cudaHostRegister(
-                self.array.ctypes.data,
-                self.nbytes,
-                0,
-            )
-            if error != 0:
-                raise RuntimeError(f"cudaHostRegister failed: {error}")
-            self._registered = True
-            self.tensor = torch.from_numpy(self.array)
-            if not self.tensor.is_pinned():
-                raise RuntimeError("CUDA-registered memfd is not pinned")
-        except Exception:
-            self.close()
-            raise
-
-    def view(self, shape: tuple[int, ...]) -> tuple[np.ndarray, torch.Tensor]:
-        """The first bytes as ``shape``, an array and a pinned tensor."""
-        nbytes = int(np.prod(shape, dtype=np.int64))
-        return (
-            self.array.reshape(-1)[:nbytes].reshape(shape),
-            self.tensor.view(-1)[:nbytes].view(shape),
-        )
-
-    def close(self) -> None:
-        if self._registered and self.array is not None:
-            try:
-                torch.cuda.cudart().cudaHostUnregister(self.array.ctypes.data)
-            except Exception:
-                pass
-            self._registered = False
-        self.tensor = None
-        self.array = None
-        if self.mapping is not None:
-            self.mapping.close()
-            self.mapping = None
-        if self.fd >= 0:
-            os.close(self.fd)
-            self.fd = -1
+_cached_cuda_video_buffer: torch.Tensor | None = None
 
 
 @contextmanager
 def _acquire_cuda_video_buffer(shape: tuple[int, ...]):
-    """A staging buffer as ``(array, pinned tensor)`` views of ``shape``. The
-    cached one serves every request it is large enough for: registering a new
-    one with CUDA costs ~20 ms on B300 at each change of frame size."""
+    """Return NumPy and tensor views of the same pinned staging buffer."""
     global _cached_cuda_video_buffer
 
-    buffer = None
-    stale_buffer = None
+    nbytes = math.prod(shape)
     with _cuda_video_buffer_cache_lock:
-        if _cached_cuda_video_buffer is not None:
-            if _cached_cuda_video_buffer.nbytes >= np.prod(shape, dtype=np.int64):
-                buffer = _cached_cuda_video_buffer
-            else:
-                stale_buffer = _cached_cuda_video_buffer
-            _cached_cuda_video_buffer = None
+        buffer = _cached_cuda_video_buffer
+        _cached_cuda_video_buffer = None
 
-    if stale_buffer is not None:
-        stale_buffer.close()
+    if buffer is None or buffer.numel() < nbytes:
+        del buffer
+        buffer = torch.empty(nbytes, dtype=torch.uint8, pin_memory=True)
 
-    if buffer is None:
-        buffer = _CudaMemfdVideoBuffer(shape)
-
+    frames = buffer[:nbytes].view(shape)
     try:
-        yield buffer.view(shape)
+        yield frames.numpy(), frames
     finally:
         with _cuda_video_buffer_cache_lock:
             if (
-                buffer.nbytes <= _MAX_CACHED_CUDA_VIDEO_BUFFER_BYTES
+                buffer.numel() <= _MAX_CACHED_CUDA_VIDEO_BUFFER_BYTES
                 and _cached_cuda_video_buffer is None
             ):
                 _cached_cuda_video_buffer = buffer
-                buffer = None
-        if buffer is not None:
-            buffer.close()
 
 
 def _close_cached_cuda_video_buffer() -> None:
     global _cached_cuda_video_buffer
 
     with _cuda_video_buffer_cache_lock:
-        buffer = _cached_cuda_video_buffer
         _cached_cuda_video_buffer = None
-    if buffer is not None:
-        buffer.close()
 
 
 atexit.register(_close_cached_cuda_video_buffer)
@@ -330,7 +251,7 @@ class CudaVideoEncoder:
     """Encode [3, T, H, W] CUDA frames in [0, 1] to an MP4 as they arrive.
 
     ``write`` only queues the uint8 conversion on the current stream; a writer
-    thread stages each chunk in registered host memory and pipes it to ffmpeg,
+    thread stages each chunk in pinned host memory and pipes it to ffmpeg,
     so a caller that produces frames in pieces keeps its own GPU work going.
     """
 
@@ -343,7 +264,7 @@ class CudaVideoEncoder:
         output_compression: Optional[int] = None,
     ) -> bool:
         """Whether this output target is eligible for CUDA video encoding."""
-        if "memfd_create" not in vars(os) or device.type != "cuda":
+        if device.type != "cuda":
             return False
         if os.path.splitext(save_file_path)[1].lower() != ".mp4":
             return False
@@ -598,8 +519,6 @@ class CudaVideoEncoder:
                     copied.synchronize()
                     # the copy is done, so the allocator may hand this block out again
                     del chunk, ready
-                    # write() copies into the pipe; sendfile would only lend it these
-                    # pages, and the next chunk overwrites them before ffmpeg reads
                     _write_all(stdin.fileno(), staged[: count * frame_bytes])
         except BaseException as exc:
             self._error = exc
